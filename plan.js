@@ -20,7 +20,9 @@ function leverageFor(gross, cap) {
  * The orders that take an account from its positions to today's book.
  *
  * Every coin with a weight or an open position is planned: a position in a
- * coin the book no longer holds goes to 0. Reductions come first (reduce-only),
+ * coin the book no longer holds goes to 0. `positions` holds the bot's own
+ * coins only (see `managedCoins`): anything else on the account is the user's
+ * and never reaches the planner. Reductions come first (reduce-only),
  * so margin is freed before it is used. A position that flips side is closed,
  * then opened. Increases below the contract minimum are skipped and reported,
  * not forced. With `reduceOnly` only the reductions are kept: positions shrink

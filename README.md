@@ -14,14 +14,14 @@ The bot does not compute a book. Each 15-minute pass fetches it once from the Xa
 
 Modelled on [shark-bot](https://github.com/harshalmadnani/shark-bot), with BingX in place of Shark Exchange and these changes:
 
-- **The bot owns the account's USDT perpetuals.** A position in a coin the book does not hold is closed. USDC-margined positions are left alone.
+- **Only the bot's own coins are traded**: the old 16-coin universe, every coin the bot has a successful order for on the account (its activity records), and the current book's coins. A position in any of those that the book no longer holds is closed. Every other position is the user's and is left alone (shark-bot closes them).
 - **Disconnect does not close anything** unless asked: `DELETE /accounts/:id?close=true`.
 - **Reductions first, reduce-only**, then increases. A side flip is a close then an open.
 - **Every order has a `clientOrderId`** (account, day, coin, step). A lost reply is looked up, not resent.
 - **Leverage capped** at `MAX_LEVERAGE` (10). A book that needs more is scaled down evenly, which is a departure from the backtest on those days and is recorded in `lastError`.
 - **A failing day is retried 3 times**, not every 15 minutes until midnight.
 - **Key problems pause the account** with a message for the user (revoked key, missing permission, IP not whitelisted).
-- **The 75% drawdown stop** closes every USDT perpetual position and halts the account. It runs before the book is fetched, so it works without one.
+- **The 75% drawdown stop** closes the bot's own coins and halts the account. It runs before the book is traded, so it works without one.
 
 ## Files
 
@@ -40,7 +40,7 @@ Modelled on [shark-bot](https://github.com/harshalmadnani/shark-bot), with BingX
 
 - `POST /accounts` `{ ownerId, apiKey, apiSecret }`: checks the key, at least `MIN_EQUITY_USDT`, one-way mode; saves it and starts a first rebalance.
 - `GET /accounts/:id`: status and the book's positions.
-- `GET /accounts/:id/portfolio`: balance, all positions (`inBook` for every USDT perpetual the bot manages), recent fills.
+- `GET /accounts/:id/portfolio`: balance, all positions (`inBook` for the bot's own coins), recent fills.
 - `DELETE /accounts/:id[?close=true]`
 - `GET /prices?symbols=BTCUSDT,ETHUSDT`
 

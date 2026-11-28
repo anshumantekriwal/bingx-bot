@@ -2,7 +2,7 @@ const crypto = require("crypto");
 const http = require("http");
 const store = require("./store");
 const { BingXClient, bingxError, proxied } = require("./bingx");
-const { rebalanceAccount, disconnectAccount, runDue, isRunning, equityOf, bookPositions, ensureOneWay } = require("./rebalance");
+const { rebalanceAccount, disconnectAccount, runDue, isRunning, equityOf, bookPositions, managedCoins, ensureOneWay } = require("./rebalance");
 const { loadPortfolio, quotes } = require("./portfolio");
 
 const port = Number(process.env.PORT) || 3000;
@@ -167,7 +167,8 @@ async function handle(req, res) {
     if (!row) return sendJson(res, 404, { error: "Account not found" });
     if (portfolioMatch) return sendJson(res, 200, await loadPortfolio(row));
     const client = new BingXClient(row.api_key, await store.secretOf(row));
-    const live = await bookPositions(client)
+    const live = await managedCoins(row.id)
+      .then((coins) => bookPositions(client, coins))
       .then((positions) => ({ positions: [...positions].filter(([, qty]) => qty !== 0).map(([coin, qty]) => ({ symbol: `${coin}-USDT`, side: qty < 0 ? "short" : "long", quantity: Math.abs(qty) })) }))
       .catch((error) => ({ error: error.message }));
     return sendJson(res, 200, {

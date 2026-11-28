@@ -274,6 +274,18 @@ async function markRun(id, { peakEquity, lastRebalanceDay, halted, lastError, pa
   );
 }
 
+/**
+ * Coins the bot has a successful order for on this account (activity kind 'order', ok), from their
+ * BingX symbols (BTC-USDT -> BTC). One query per account run.
+ */
+async function tradedCoins(accountId) {
+  const result = await getPool().query(
+    "SELECT DISTINCT symbol FROM activity WHERE account_id = $1 AND kind = 'order' AND ok IS TRUE AND symbol LIKE '%-USDT'",
+    [accountId]
+  );
+  return result.rows.map((row) => String(row.symbol).replace(/-USDT$/, ""));
+}
+
 async function deleteAccount(id) {
   await getPool().query("DELETE FROM accounts WHERE id = $1", [id]);
 }
@@ -350,6 +362,7 @@ module.exports = {
   secretOf,
   listTradable,
   markRun,
+  tradedCoins,
   deleteAccount,
   publicAccount,
   getPool,

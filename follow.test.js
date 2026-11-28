@@ -16,9 +16,11 @@ const CONTRACTS = {
   APT: [1, 5.3], ARB: [1, 17.6], BCH: [2, 0.01], BTC: [4, 0.0001], CRV: [1, 11.7], JUP: [2, 8.65],
   VVV: [4, 0.0729], XPL: [2, 42.66], CASHCAT: [1, 46.5], "1000PEPE": [0, 574], ETH: [2, 0.01],
   NOPRICE: [0, 1], // listed, but the ticker has no price for it
+  DOGE: [0, 1],
+  WIF: [1, 1], // not in the old universe, never traded by the bot: a user's own coin in these tests
 };
 const PRICES = {
-  APT: 1.5, ARB: 0.2, BCH: 500, BTC: 90_000, CRV: 0.4, JUP: 0.25, VVV: 3, XPL: 0.15, CASHCAT: 0.01, "1000PEPE": 0.0045, ETH: 3000,
+  APT: 1.5, ARB: 0.2, BCH: 500, BTC: 90_000, CRV: 0.4, JUP: 0.25, VVV: 3, XPL: 0.15, CASHCAT: 0.01, "1000PEPE": 0.0045, ETH: 3000, DOGE: 0.2, WIF: 2,
 };
 
 /** Today's real book (2026-11-28): ten coins at 0.09 each, gross 0.9. */
@@ -73,7 +75,7 @@ function exchange({ positions = {} } = {}) {
   return { calls, orders };
 }
 
-function stubStore({ lastDay = null, lastBook = null } = {}) {
+function stubStore({ lastDay = null, lastBook = null, traded = [] } = {}) {
   const row = { id: ID, book: "flywheel", owner_id: "did:privy:x", api_key: "FAKEKEYFAKEKEYFAKE", peak_equity: EQUITY, last_rebalance_day: lastDay, last_book_date: lastBook, last_error: null, halted: false, paused_reason: null };
   const marks = [];
   const activity = [];
@@ -84,6 +86,7 @@ function stubStore({ lastDay = null, lastBook = null } = {}) {
   store.secretOf = async () => "FAKESECRETFAKESECRET";
   store.recordActivity = async (event) => { activity.push(event); };
   store.markRun = async (id, fields) => { marks.push({ id, ...fields }); };
+  store.tradedCoins = async () => traded;
   return { marks, activity };
 }
 
@@ -319,4 +322,45 @@ test("a book coin BingX does not list is skipped with an error line; the rest tr
   const end = applyOrders({}, orders);
   assert.ok(Math.abs(end.BTC * PRICES.BTC + 900) < 1e-6, "not renormalized: still 9% of equity");
   assert.ok(Math.abs(end.VVV * PRICES.VVV - 900) < 0.01);
+});
+
+test("only the bot's own coins are traded: a user's manual position is untouched, earlier book and old-universe coins are closed", async () => {
+  const restore = silence();
+  // WIF: the user's own (never traded by the bot). CASHCAT: traded from an earlier engine book, not in today's.
+  // DOGE: one of the old 16 coins. BTC: in today's book.
+  const start = { WIF: 50, CASHCAT: 90_000, DOGE: 1000, BTC: -0.01 };
+  const { orders } = exchange({ positions: start });
+  stubStore({ traded: ["CASHCAT", "BTC"] });
+  const result = await rb.rebalanceAccount(ID, { due: true, bookResult: book({ weights: { BTC: -0.09 } }) });
+  restore();
+  assert.deepEqual(result.errors, []);
+  assert.ok(!orders.some((o) => o.symbol === "WIF-USDT"), "the user's WIF position is never touched");
+  const end = applyOrders(start, orders);
+  assert.equal(end.WIF, 50);
+  assert.equal(end.CASHCAT, 0, "a coin from an earlier engine book that left the book is closed");
+  assert.equal(end.DOGE, 0, "an old-universe position is closed");
+  assert.equal(end.BTC, -0.01, "the book coin is already at target");
+});
+
+test("the drawdown stop and disconnect close only the bot's own coins", async () => {
+  const start = { WIF: 50, CASHCAT: 90_000, ETH: 0.5 };
+  const { orders } = exchange({ positions: start });
+  stubStore({ traded: ["CASHCAT"] });
+  const client = new (require("./bingx").BingXClient)("FAKEKEYFAKEKEYFAKE", "FAKESECRETFAKESECRET");
+  const errors = await rb.closeBook(client, ID, "exit");
+  assert.deepEqual(errors, []);
+  assert.ok(orders.every((o) => o.reduceOnly));
+  const end = applyOrders(start, orders);
+  assert.deepEqual(end, { WIF: 50, CASHCAT: 0, ETH: 0 }, "WIF is the user's and stays");
+
+  // The drawdown stop inside a run: equity 10,000 against a 50,000 peak.
+  const halted = exchange({ positions: start });
+  const { marks } = stubStore({ traded: ["CASHCAT"] });
+  store.claimRun = async (id) => ({ id, book: "flywheel", api_key: "K", peak_equity: 50_000, last_rebalance_day: null, last_book_date: null, halted: false, paused_reason: null });
+  const restore = silence();
+  const result = await rb.rebalanceAccount(ID, { due: true, bookResult: book() });
+  restore();
+  assert.equal(result.halted, true);
+  assert.equal(marks.at(-1).halted, true);
+  assert.equal(applyOrders(start, halted.orders).WIF, 50, "the drawdown stop leaves the user's coin alone");
 });

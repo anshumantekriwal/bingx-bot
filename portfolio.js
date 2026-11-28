@@ -1,3 +1,4 @@
+const { UNIVERSE } = require("./book");
 const { BingXClient, publicGet, bingxError, coinOf } = require("./bingx");
 const store = require("./store");
 
@@ -25,9 +26,13 @@ async function quotes(symbols) {
   return { prices, rate: null };
 }
 
-/** Everything on the account. Every USDT perpetual position is the bot's (`inBook`): one outside the engine's book is closed at the next run. */
+/**
+ * Everything on the account. `inBook` marks the bot's own coins (the old universe and every coin it has
+ * traded there); other positions are the user's: shown, never traded.
+ */
 async function loadPortfolio(row) {
   const client = new BingXClient(row.api_key, await store.secretOf(row));
+  const own = new Set([...UNIVERSE, ...(await store.tradedCoins(row.id).catch(() => []))]);
   const [balance, positions] = await Promise.all([
     client.get("/openApi/swap/v3/user/balance"),
     client.get("/openApi/swap/v2/user/positions"),
@@ -56,7 +61,7 @@ async function loadPortfolio(row) {
     balanceError,
     positions: (positionsError ? [] : positions.body.data || []).map((p) => ({
       symbol: p.symbol,
-      inBook: /^[A-Z0-9]+-USDT$/.test(String(p.symbol || "")),
+      inBook: /^[A-Z0-9]+-USDT$/.test(String(p.symbol || "")) && own.has(coinOf(p.symbol)),
       side: String(p.positionSide).toUpperCase() === "SHORT" || Number(p.positionAmt) < 0 ? "short" : "long",
       quantity: Math.abs(num(p.positionAmt) || 0),
       entryPrice: num(p.avgPrice),

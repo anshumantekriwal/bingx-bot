@@ -1,4 +1,4 @@
-const { shouldHalt } = require("./book");
+const { UNIVERSE, shouldHalt } = require("./book");
 const { BingXClient, publicGet, bingxError, symbolOf, coinOf } = require("./bingx");
 const { planOrders, leverageFor, grossOf, NOT_LISTED, NO_PRICE } = require("./plan");
 const { fetchBook, bookFor, bookKey } = require("./engine");
@@ -83,10 +83,16 @@ async function equityOf(client) {
 }
 
 /**
- * Signed quantity per coin for every USDT perpetual position on the account. The bot owns the account: a
- * position in a coin the engine's book does not hold is closed.
+ * The coins the bot treats as its own on an account: the old 16-coin universe, every coin it has a
+ * successful order for there, and the current book's coins. A position in any other coin was opened by the
+ * user: it is never read into a plan, never closed and never counted.
  */
-async function bookPositions(client) {
+async function managedCoins(accountId, bookCoins = []) {
+  return new Set([...UNIVERSE, ...(await store.tradedCoins(accountId)), ...bookCoins]);
+}
+
+/** Signed quantity per coin, for the bot's own coins only (`coins`). Other positions are the user's and are not read here. */
+async function bookPositions(client, coins = new Set(UNIVERSE)) {
   const response = await client.get("/openApi/swap/v2/user/positions");
   const error = bingxError(response);
   if (error) throw new Error(error);
@@ -94,6 +100,7 @@ async function bookPositions(client) {
   for (const position of response.body.data || []) {
     if (!isUsdtSymbol(position.symbol)) continue;
     const coin = coinOf(position.symbol);
+    if (!coins.has(coin)) continue;
     const amount = Number(position.positionAmt) || 0;
     const side = String(position.positionSide || "").toUpperCase();
     const signed = side === "SHORT" ? -Math.abs(amount) : side === "LONG" ? Math.abs(amount) : amount;
@@ -165,11 +172,11 @@ async function place(client, order, clientOrderId) {
 const LEASE_LOST = "Lost the run lease to another copy of the bot; stopped before the remaining orders";
 
 /**
- * Close every USDT perpetual position on the account, reduce-only. Used by the drawdown stop and on disconnect.
- * `renew` is called before every order; when it returns false the close stops.
+ * Close the bot's own coins only (`coins`, default: `managedCoins`), reduce-only. Used by the drawdown stop
+ * and on disconnect. `renew` is called before every order; when it returns false the close stops.
  */
-async function closeBook(client, accountId, label, { renew } = {}) {
-  const positions = await bookPositions(client);
+async function closeBook(client, accountId, label, { renew, coins } = {}) {
+  const positions = await bookPositions(client, coins || (await managedCoins(accountId)));
   const info = await contracts();
   const prices = Object.fromEntries([...positions.keys()].map((coin) => [coin, 1]));
   const { orders } = planOrders({ weights: {}, equity: 1, prices, positions, contracts: info, band: 0 });
@@ -252,6 +259,8 @@ async function rebalanceAccount(id, options = {}) {
       return { skipped: true };
     }
     const renew = () => store.renewRun(id);
+    // Read once for the run: the plan and the drawdown stop only touch these coins.
+    const coins = await managedCoins(id, pick.ready ? Object.keys(pick.book.weights) : []);
     await track(row, { kind: "rebalance", ok: true, detail: "started" });
     const client = new BingXClient(row.api_key, await store.secretOf(row));
 
@@ -259,7 +268,7 @@ async function rebalanceAccount(id, options = {}) {
     const peak = row.peak_equity == null ? equity : Math.max(row.peak_equity, equity);
 
     if (shouldHalt(equity, peak)) {
-      const errors = await closeBook(client, id, "halt", { renew });
+      const errors = await closeBook(client, id, "halt", { renew, coins });
       if (errors.includes(LEASE_LOST)) {
         await track(row, { kind: "halt", equity, ok: false, detail: LEASE_LOST });
         return { skipped: true, leaseLost: true };
@@ -298,7 +307,7 @@ async function rebalanceAccount(id, options = {}) {
       return { date: book.tradeDate, mode: book.mode, weights: {}, equity, orders: 0, errors: [], skipped: [] };
     }
 
-    const [info, prices, positions] = await Promise.all([contracts(), lastPrices(), bookPositions(client)]);
+    const [info, prices, positions] = await Promise.all([contracts(), lastPrices(), bookPositions(client, coins)]);
     const { weights, scale } = fitToLeverage(weightsForMode(book), MAX_LEVERAGE);
     const { orders, skipped } = planOrders({ weights, equity, prices, positions, contracts: info, reduceOnly: book.mode === "reduce_only" });
 
@@ -454,4 +463,4 @@ async function runDue({ fetch: fetchOnce = fetchBook } = {}) {
 
 const isRunning = (id) => running.has(id);
 
-module.exports = { rebalanceAccount, disconnectAccount, runDue, isRunning, closeBook, equityOf, bookPositions, ensureOneWay, contracts, lastPrices, fitToLeverage, weightsForMode, utcDay, orderId, LEASE_LOST };
+module.exports = { rebalanceAccount, disconnectAccount, runDue, isRunning, closeBook, equityOf, bookPositions, managedCoins, ensureOneWay, contracts, lastPrices, fitToLeverage, weightsForMode, utcDay, orderId, LEASE_LOST };
