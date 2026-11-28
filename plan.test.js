@@ -19,10 +19,22 @@ test("opens a new book from flat", () => {
   ]);
 });
 
-test("leaves coins outside the book alone", () => {
+test("closes positions in coins outside the book, whatever the coin", () => {
   const positions = new Map([["PEPE", 1_000_000], ["BTC", 0.0062]]);
-  const { orders } = planOrders({ weights: { BTC: 0.5 }, equity: 1000, prices, positions, contracts });
+  const { orders } = planOrders({
+    weights: { BTC: 0.5 },
+    equity: 1000,
+    prices: { ...prices, PEPE: 0.00001 },
+    positions,
+    contracts: { ...contracts, PEPE: { precision: 0, minQty: 1, minUsdt: 2 } },
+  });
+  assert.deepEqual(orders, [{ coin: "PEPE", side: "SELL", quantity: 1_000_000, reduceOnly: true }]);
+});
+
+test("a position BingX no longer lists is reported, not traded", () => {
+  const { orders, skipped } = planOrders({ weights: {}, equity: 1000, prices, positions: new Map([["GONE", 5]]), contracts });
   assert.equal(orders.length, 0);
+  assert.deepEqual(skipped, [{ coin: "GONE", reason: "not listed on BingX" }]);
 });
 
 test("reductions come before increases, and a flip closes then opens", () => {
@@ -84,6 +96,12 @@ test("order ids are stable per account, day, coin and step, and within BingX's 4
   const id = orderId("0f3c9a1e-1111-2222-3333-444455556666", "2026-11-04", "DOGE", 12);
   assert.equal(id, "fw0f3c9a1e20261104doge12");
   assert.ok(id.length <= 40);
+  const long = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  const first = orderId("0f3c9a1e-1111-2222-3333-444455556666", "2026-11-04", long, 1);
+  const second = orderId("0f3c9a1e-1111-2222-3333-444455556666", "2026-11-04", long, 12);
+  assert.ok(first.length <= 40 && second.length <= 40);
+  assert.notEqual(first, second, "a long coin name is shortened, never the step");
+  assert.ok(second.endsWith("12"));
 });
 
 test("the signature covers parameters sorted by key", () => {

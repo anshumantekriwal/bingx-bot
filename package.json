@@ -2,7 +2,7 @@
   "name": "bingx-bot",
   "version": "1.0.0",
   "private": true,
-  "description": "Flywheel HighIQ Algo: runs the Momentum Rider book on users' own BingX accounts",
+  "description": "Flywheel HighIQ Algo: runs the Xade engine's daily book on users' own BingX accounts",
   "scripts": {
     "start": "node server.js",
     "test": "node --test"

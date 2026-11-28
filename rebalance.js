@@ -1,9 +1,9 @@
-const { UNIVERSE, targetWeights, shouldHalt } = require("./book");
+const { shouldHalt } = require("./book");
 const { BingXClient, publicGet, bingxError, symbolOf, coinOf } = require("./bingx");
-const { planOrders, leverageFor, grossOf } = require("./plan");
+const { planOrders, leverageFor, grossOf, NOT_LISTED, NO_PRICE } = require("./plan");
+const { fetchBook, bookFor, bookKey } = require("./engine");
 const store = require("./store");
 
-const DAY_MS = 24 * 60 * 60 * 1000;
 /** Leverage the bot will set on any coin. The book is scaled down to fit under it. */
 const MAX_LEVERAGE = Number(process.env.MAX_LEVERAGE) || 10;
 /** A failing day is retried this many times, then left until tomorrow. */
@@ -29,14 +29,21 @@ function isKeyProblem(message) {
   return /signature|api ?key|apikey|permission|whitelist|ip |not allowed|unauthori|forbidden|invalid key/i.test(message || "");
 }
 
+/** USDT-margined perpetuals only: BTC-USDT is coin BTC. USDC and other quote currencies are not traded. */
+const isUsdtSymbol = (symbol) => /^[A-Z0-9]+-USDT$/.test(String(symbol || ""));
+
+/**
+ * Every open USDT perpetual on BingX, keyed by coin. A book coin trades on `${coin}-USDT` (Lighter's
+ * 1000PEPE is BingX's 1000PEPE-USDT); a coin missing here is not listed and is skipped.
+ */
 async function contracts() {
   const response = await publicGet("/openApi/swap/v2/quote/contracts");
   const error = bingxError(response);
   if (error) throw new Error(error);
   const out = {};
   for (const row of response.body.data || []) {
+    if (!isUsdtSymbol(row.symbol)) continue;
     const coin = coinOf(row.symbol);
-    if (!UNIVERSE.includes(coin)) continue;
     if (Number(row.status) !== 1 || row.apiStateOpen === false || row.apiStateOpen === "false") continue;
     out[coin] = {
       precision: Number(row.quantityPrecision) || 0,
@@ -47,23 +54,21 @@ async function contracts() {
   return out;
 }
 
-/** Closed daily candles, oldest first. BingX returns newest first and includes today's open candle. */
-async function dailyHistory(coin) {
-  const response = await publicGet("/openApi/swap/v3/quote/klines", { symbol: symbolOf(coin), interval: "1d", limit: 400 });
+/**
+ * Last price per coin for every USDT perpetual, from one ticker call. Sizing uses the price of the very
+ * symbol that is traded, so a 1000-coin contract (1000PEPE-USDT) is sized in its own units.
+ */
+async function lastPrices() {
+  const response = await publicGet("/openApi/swap/v1/ticker/price");
   const error = bingxError(response);
-  if (error) throw new Error(`${coin} candles: ${error}`);
-  const now = Date.now();
-  const bars = [];
-  for (const candle of response.body.data || []) {
-    const start = Number(candle.time);
-    const open = Number(candle.open);
-    const close = Number(candle.close);
-    if (!Number.isFinite(start) || start + DAY_MS > now) continue;
-    if (!(open > 0) || !(close > 0)) continue;
-    bars.push({ date: new Date(start).toISOString().slice(0, 10), open, close });
+  if (error) throw new Error(`prices: ${error}`);
+  const out = {};
+  for (const row of Array.isArray(response.body.data) ? response.body.data : []) {
+    if (!isUsdtSymbol(row.symbol)) continue;
+    const price = Number(row.price);
+    if (price > 0) out[coinOf(row.symbol)] = price;
   }
-  bars.sort((a, b) => a.date.localeCompare(b.date));
-  return { coin, bars };
+  return out;
 }
 
 async function equityOf(client) {
@@ -77,15 +82,18 @@ async function equityOf(client) {
   return equity;
 }
 
-/** Signed quantity per coin, for the book's coins only. Other positions are the user's and are not read here. */
+/**
+ * Signed quantity per coin for every USDT perpetual position on the account. The bot owns the account: a
+ * position in a coin the engine's book does not hold is closed.
+ */
 async function bookPositions(client) {
   const response = await client.get("/openApi/swap/v2/user/positions");
   const error = bingxError(response);
   if (error) throw new Error(error);
   const qty = new Map();
   for (const position of response.body.data || []) {
+    if (!isUsdtSymbol(position.symbol)) continue;
     const coin = coinOf(position.symbol);
-    if (!UNIVERSE.includes(coin)) continue;
     const amount = Number(position.positionAmt) || 0;
     const side = String(position.positionSide || "").toUpperCase();
     const signed = side === "SHORT" ? -Math.abs(amount) : side === "LONG" ? Math.abs(amount) : amount;
@@ -118,9 +126,14 @@ async function prepareSymbol(client, coin, leverage) {
   return levError ? `${coin} leverage: ${levError}` : null;
 }
 
-/** An id per account, day, coin and step, so a retried request can be matched instead of doubled. */
-function orderId(accountId, day, coin, step) {
-  return `fw${accountId.replace(/-/g, "").slice(0, 8)}${day.replace(/-/g, "")}${coin}${step}`.toLowerCase().slice(0, 40);
+/**
+ * An id per account, day, coin and step, so a retried request can be matched instead of doubled. Within
+ * BingX's 40 characters; a long coin name is shortened, never the step, so two steps never share an id.
+ */
+function orderId(accountId, day, coin, step, prefix = "fw") {
+  const head = `${prefix}${accountId.replace(/-/g, "").slice(0, 8)}${day.replace(/-/g, "")}`;
+  const tail = String(step);
+  return `${head}${coin.slice(0, Math.max(0, 40 - head.length - tail.length))}${tail}`.toLowerCase().slice(0, 40);
 }
 
 async function place(client, order, clientOrderId) {
@@ -152,15 +165,14 @@ async function place(client, order, clientOrderId) {
 const LEASE_LOST = "Lost the run lease to another copy of the bot; stopped before the remaining orders";
 
 /**
- * Close the book's own coins only, reduce-only. Used by the drawdown stop and on disconnect.
+ * Close every USDT perpetual position on the account, reduce-only. Used by the drawdown stop and on disconnect.
  * `renew` is called before every order; when it returns false the close stops.
  */
 async function closeBook(client, accountId, label, { renew } = {}) {
   const positions = await bookPositions(client);
   const info = await contracts();
-  const zero = Object.fromEntries(UNIVERSE.map((coin) => [coin, 0]));
-  const prices = Object.fromEntries(UNIVERSE.map((coin) => [coin, 1]));
-  const { orders } = planOrders({ weights: zero, equity: 1, prices, positions, contracts: info, band: 0 });
+  const prices = Object.fromEntries([...positions.keys()].map((coin) => [coin, 1]));
+  const { orders } = planOrders({ weights: {}, equity: 1, prices, positions, contracts: info, band: 0 });
   const errors = [];
   for (const [index, order] of orders.entries()) {
     if (renew && !(await renew())) {
@@ -195,9 +207,15 @@ function fitToLeverage(weights, cap) {
   return { weights: Object.fromEntries(Object.entries(weights).map(([coin, w]) => [coin, w * scale])), scale };
 }
 
+/** Target weights for a book mode: `flatten` targets 0 everywhere, the other modes the book's weights. */
+function weightsForMode(book) {
+  return book.mode === "flatten" ? {} : book.weights;
+}
+
 /**
  * One daily run for one account. `options.due` marks a run from the 15-minute loop: it is skipped when
- * another copy of the bot already finished the account today.
+ * another copy of the bot already finished the account today. `options.bookResult` is the engine book the
+ * loop fetched once for the pass (from `fetchBook`); without it the run fetches the book itself.
  */
 async function rebalanceAccount(id, options = {}) {
   if (running.has(id)) {
@@ -221,8 +239,14 @@ async function rebalanceAccount(id, options = {}) {
       return { skipped: true, locked: true };
     }
     leased = true;
+    // The engine's book for today. Without one nothing is traded and the day stays open, so the loop retries.
+    const pick = bookFor(options.bookResult || (await fetchBook()), today);
+    const key = pick.ready ? bookKey(pick.book) : null;
     // The due list was read before this lease was taken; another copy may have finished the account since.
-    if (options.due && row.last_rebalance_day === today) return { skipped: true, done: true };
+    // With a book, done means this book was traded; without one, that the account already ran today.
+    if (options.due && (pick.ready ? row.last_book_date === key : row.last_rebalance_day === today)) {
+      return { skipped: true, done: true };
+    }
     if (row.halted || row.paused_reason) {
       await track(row, { kind: "skip", ok: false, detail: row.halted ? "halted" : row.paused_reason });
       return { skipped: true };
@@ -257,17 +281,32 @@ async function rebalanceAccount(id, options = {}) {
       return { paused: modeProblem };
     }
 
-    const [info, histories, positions] = await Promise.all([
-      contracts(),
-      Promise.all(UNIVERSE.map(dailyHistory)),
-      bookPositions(client),
-    ]);
-    const book = targetWeights(histories);
-    const { weights, scale } = fitToLeverage(book.weights, MAX_LEVERAGE);
-    const prices = Object.fromEntries(histories.map((h) => [h.coin, h.bars[h.bars.length - 1]?.close ?? null]));
-    const { orders, skipped } = planOrders({ weights, equity, prices, positions, contracts: info });
+    if (!pick.ready) {
+      if (!options.bookResult) console.error(`rebalance ${id.slice(0, 8)}: nothing traded, ${pick.reason}`);
+      if (!pick.notYet) {
+        await store.markRun(id, { peakEquity: peak, lastRebalanceDay: row.last_rebalance_day, halted: false, lastError: `Nothing traded: ${pick.reason}` });
+      }
+      await track(row, { kind: "skip", equity, ok: false, detail: `nothing traded: ${pick.reason}` });
+      return { skipped: true, noBook: pick.reason };
+    }
+    const book = pick.book;
+
+    if (book.mode === "hold") {
+      await store.markRun(id, { peakEquity: peak, lastRebalanceDay: today, lastBookDate: key, halted: false, lastError: null });
+      console.log(`rebalance ${id.slice(0, 8)} hold (${book.version} ${book.tradeDate}): no orders`);
+      await track(row, { kind: "rebalance", equity, ok: true, detail: `hold: the ${book.version} book for ${book.tradeDate} says hold, no orders` });
+      return { date: book.tradeDate, mode: book.mode, weights: {}, equity, orders: 0, errors: [], skipped: [] };
+    }
+
+    const [info, prices, positions] = await Promise.all([contracts(), lastPrices(), bookPositions(client)]);
+    const { weights, scale } = fitToLeverage(weightsForMode(book), MAX_LEVERAGE);
+    const { orders, skipped } = planOrders({ weights, equity, prices, positions, contracts: info, reduceOnly: book.mode === "reduce_only" });
 
     const errors = [];
+    for (const skip of skipped) {
+      if (skip.reason === NOT_LISTED) console.error(`rebalance ${id.slice(0, 8)}: ${skip.coin} skipped, BingX does not list ${symbolOf(skip.coin)}`);
+      if (skip.reason === NO_PRICE) errors.push(`${skip.coin}: no price from BingX`);
+    }
     const leverage = leverageFor(grossOf(weights), MAX_LEVERAGE);
     const prepared = new Set();
     for (const skip of skipped) {
@@ -300,7 +339,8 @@ async function rebalanceAccount(id, options = {}) {
             continue;
           }
         }
-        await place(client, order, orderId(id, today, order.coin, index));
+        // "fe" ids (engine book, trade day) never collide with the old rules' "fw" ids from earlier the same day.
+        await place(client, order, orderId(id, book.tradeDate, order.coin, index, "fe"));
         await track(row, { ...fields, ok: true, detail: order.reduceOnly ? "reduce" : "open" });
       } catch (error) {
         errors.push(error.message);
@@ -310,26 +350,29 @@ async function rebalanceAccount(id, options = {}) {
     }
 
     const keyProblem = errors.find(isKeyProblem);
-    const tries = (attempts.get(`${id}:${today}`) || 0) + 1;
-    attempts.set(`${id}:${today}`, tries);
+    const tries = (attempts.get(`${id}:${key}`) || 0) + 1;
+    attempts.set(`${id}:${key}`, tries);
     const done = errors.length === 0 || tries >= MAX_ATTEMPTS_PER_DAY;
     const notes = [...errors, ...skipped.map((s) => `${s.coin} skipped: ${s.reason}`)];
     if (scale < 1) notes.push(`book scaled to ${(scale * 100).toFixed(0)}% to stay within ${MAX_LEVERAGE}x`);
     await store.markRun(id, {
       peakEquity: peak,
       lastRebalanceDay: done ? today : row.last_rebalance_day,
+      // Same rule as the day marker: the book counts as traded once the run is clean or out of retries.
+      lastBookDate: done ? key : null,
       halted: false,
       lastError: notes.length ? notes.join("; ") : null,
       pausedReason: keyProblem ? `BingX refused the API key: ${keyProblem}. Check the key, its permissions and its IP whitelist, then reconnect.` : null,
     });
-    console.log(`rebalance ${id.slice(0, 8)} orders=${orders.length} errors=${errors.length} skipped=${skipped.length} scale=${scale.toFixed(2)}`);
+    const summary = `${book.version} ${book.tradeDate} mode=${book.mode} orders=${orders.length} errors=${errors.length} skipped=${skipped.length} scale=${scale.toFixed(2)}`;
+    console.log(`rebalance ${id.slice(0, 8)} ${summary}`);
     await track(row, {
       kind: "rebalance",
       equity,
       ok: errors.length === 0,
-      detail: `finished orders=${orders.length} errors=${errors.length} skipped=${skipped.length} scale=${scale.toFixed(2)}`,
+      detail: `finished ${summary}`,
     });
-    return { date: book.date, weights, equity, orders: orders.length, errors, skipped };
+    return { date: book.tradeDate, mode: book.mode, weights, equity, orders: orders.length, errors, skipped };
   } catch (error) {
     const message = error.message || String(error);
     await store
@@ -387,14 +430,28 @@ async function disconnectAccount(id, { close = false, waitMs = 25000 } = {}) {
   }
 }
 
-async function runDue() {
+/**
+ * The 15-minute loop: one engine book fetch per pass, shared by every due account. With today's book, an
+ * account is due until it has traded that book (its last_book_date), even if it already ran today on the old
+ * rules. Without one, the accounts that have not run today are visited (drawdown stop, error recorded).
+ */
+async function runDue({ fetch: fetchOnce = fetchBook } = {}) {
   const today = utcDay();
   const accounts = await store.listTradable();
-  const due = accounts.filter((account) => account.last_rebalance_day !== today);
-  if (due.length) console.log(`rebalance due ${due.length}`);
-  for (const account of due) await rebalanceAccount(account.id, { due: true });
+  if (!accounts.length) return;
+  const bookResult = await fetchOnce();
+  const pick = bookFor(bookResult, today);
+  const key = pick.ready ? bookKey(pick.book) : null;
+  const due = accounts.filter((account) => (pick.ready ? account.last_book_date !== key : account.last_rebalance_day !== today));
+  if (!due.length) return;
+  console.log(
+    pick.ready
+      ? `rebalance due ${due.length}: ${pick.book.version} book for ${pick.book.tradeDate}, mode ${pick.book.mode}`
+      : `rebalance due ${due.length}: nothing traded this pass, ${pick.reason}; retrying in 15 minutes`
+  );
+  for (const account of due) await rebalanceAccount(account.id, { due: true, bookResult });
 }
 
 const isRunning = (id) => running.has(id);
 
-module.exports = { rebalanceAccount, disconnectAccount, runDue, isRunning, closeBook, equityOf, bookPositions, ensureOneWay, contracts, fitToLeverage, utcDay, orderId, LEASE_LOST };
+module.exports = { rebalanceAccount, disconnectAccount, runDue, isRunning, closeBook, equityOf, bookPositions, ensureOneWay, contracts, lastPrices, fitToLeverage, weightsForMode, utcDay, orderId, LEASE_LOST };

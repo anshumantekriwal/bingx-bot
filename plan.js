@@ -1,4 +1,7 @@
-const { UNIVERSE, RULES } = require("./book");
+const { RULES } = require("./book");
+
+const NOT_LISTED = "not listed on BingX";
+const NO_PRICE = "no price";
 
 /** Round toward zero to the contract's quantity precision, so the bot never asks for more than it means to. */
 function floorTo(qty, precision) {
@@ -16,10 +19,12 @@ function leverageFor(gross, cap) {
 /**
  * The orders that take an account from its positions to today's book.
  *
- * Only the book's own coins are touched: anything else on the account is the
- * user's and is left alone. Reductions come first (reduce-only), so margin is
- * freed before it is used. A position that flips side is closed, then opened.
- * Increases below the contract minimum are skipped and reported, not forced.
+ * Every coin with a weight or an open position is planned: a position in a
+ * coin the book no longer holds goes to 0. Reductions come first (reduce-only),
+ * so margin is freed before it is used. A position that flips side is closed,
+ * then opened. Increases below the contract minimum are skipped and reported,
+ * not forced. With `reduceOnly` only the reductions are kept: positions shrink
+ * toward their targets (a flip stops at flat) and nothing opens or grows.
  *
  * @param {object} input
  * @param {Record<string, number>} input.weights   signed target weight per coin (share of equity)
@@ -28,18 +33,20 @@ function leverageFor(gross, cap) {
  * @param {Map<string, number>} input.positions    signed quantity per coin
  * @param {Record<string, {precision:number, minQty:number, minUsdt:number}>} input.contracts
  * @param {number} [input.band]                    skip changes smaller than this share of equity
+ * @param {boolean} [input.reduceOnly]             keep only orders that shrink a position toward its target
  */
-function planOrders({ weights, equity, prices, positions, contracts, band = RULES.rebalanceBand }) {
+function planOrders({ weights, equity, prices, positions, contracts, band = RULES.rebalanceBand, reduceOnly = false }) {
   const reduces = [];
   const increases = [];
   const skipped = [];
 
-  for (const coin of UNIVERSE) {
+  const coins = [...new Set([...Object.keys(weights), ...positions.keys()])].sort();
+  for (const coin of coins) {
     const contract = contracts[coin];
     const price = prices[coin];
     const current = positions.get(coin) || 0;
     if (!contract || !(price > 0)) {
-      if (current !== 0 || weights[coin]) skipped.push({ coin, reason: "no price or contract" });
+      if (current !== 0 || weights[coin]) skipped.push({ coin, reason: contract ? NO_PRICE : NOT_LISTED });
       continue;
     }
 
@@ -66,6 +73,7 @@ function planOrders({ weights, equity, prices, positions, contracts, band = RULE
       }
     }
 
+    if (reduceOnly) continue;
     const opening = flips ? target : Math.sign(target) === Math.sign(current) || current === 0 ? target - current : 0;
     if (target !== 0 && Math.sign(opening) === Math.sign(target) && opening !== 0) {
       const quantity = floorTo(opening, contract.precision);
@@ -87,4 +95,4 @@ function grossOf(weights) {
   return Object.values(weights).reduce((sum, weight) => sum + Math.abs(weight), 0);
 }
 
-module.exports = { planOrders, floorTo, leverageFor, grossOf };
+module.exports = { planOrders, floorTo, leverageFor, grossOf, NOT_LISTED, NO_PRICE };

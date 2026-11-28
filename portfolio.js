@@ -1,4 +1,3 @@
-const { UNIVERSE } = require("./book");
 const { BingXClient, publicGet, bingxError, coinOf } = require("./bingx");
 const store = require("./store");
 
@@ -7,12 +6,12 @@ const num = (value) => {
   return Number.isFinite(parsed) ? parsed : null;
 };
 
-/** Latest prices keyed as BTCUSDT (the frontend's form), for the requested coins of the book. */
+/** Latest prices keyed as BTCUSDT (the frontend's form), for the requested coins. Any USDT perpetual: the engine's book is not a fixed list. */
 async function quotes(symbols) {
   const wanted = new Set(
     symbols
       .map((symbol) => String(symbol || "").toUpperCase().replace(/-?USDT$/, ""))
-      .filter((coin) => UNIVERSE.includes(coin))
+      .filter((coin) => /^[A-Z0-9]{1,30}$/.test(coin))
   );
   if (wanted.size === 0) return { prices: {}, rate: null };
   const response = await publicGet("/openApi/swap/v1/ticker/price");
@@ -26,7 +25,7 @@ async function quotes(symbols) {
   return { prices, rate: null };
 }
 
-/** Everything on the account. Positions outside the book are shown and marked, never traded. */
+/** Everything on the account. Every USDT perpetual position is the bot's (`inBook`): one outside the engine's book is closed at the next run. */
 async function loadPortfolio(row) {
   const client = new BingXClient(row.api_key, await store.secretOf(row));
   const [balance, positions] = await Promise.all([
@@ -57,7 +56,7 @@ async function loadPortfolio(row) {
     balanceError,
     positions: (positionsError ? [] : positions.body.data || []).map((p) => ({
       symbol: p.symbol,
-      inBook: UNIVERSE.includes(coinOf(p.symbol)),
+      inBook: /^[A-Z0-9]+-USDT$/.test(String(p.symbol || "")),
       side: String(p.positionSide).toUpperCase() === "SHORT" || Number(p.positionAmt) < 0 ? "short" : "long",
       quantity: Math.abs(num(p.positionAmt) || 0),
       entryPrice: num(p.avgPrice),

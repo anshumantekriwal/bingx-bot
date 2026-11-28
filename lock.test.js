@@ -9,19 +9,10 @@ const { UNIVERSE } = require("./book");
 const rb = require("./rebalance");
 
 const ID = "4d39ae0d-1111-2222-3333-444455556666";
-const DAY_MS = 24 * 60 * 60 * 1000;
-
-/** 120 closed daily candles per coin, each coin with its own steady drift, so the book forms. */
-function candles(coinIndex) {
-  const today = Math.floor(Date.now() / DAY_MS) * DAY_MS;
-  const drift = (coinIndex - UNIVERSE.length / 2) * 0.002;
-  const rows = [];
-  for (let day = 120; day >= 1; day -= 1) {
-    const t = 120 - day;
-    const close = 100 * Math.exp(drift * t + 0.01 * Math.sin(t + coinIndex));
-    rows.push({ time: today - day * DAY_MS, open: close * 0.999, close });
-  }
-  return rows.reverse(); // BingX answers newest first
+/** Today's engine book over the first eight coins: four long, four short. */
+function engineBook() {
+  const weights = Object.fromEntries(UNIVERSE.slice(0, 8).map((coin, index) => [coin, index % 2 ? -0.09 : 0.09]));
+  return { ok: true, book: { version: "brake-market", decisionDate: "2026-11-27", tradeDate: rb.utcDay(), mode: "trade", weights } };
 }
 
 /** Fake BingX: records every request path and answers like a funded, flat, one-way account. */
@@ -33,17 +24,16 @@ function exchange() {
     req.destroy = () => {};
     req.end = () =>
       setImmediate(() => {
-        const [path, query = ""] = options.path.split("?");
+        const [path] = options.path.split("?");
         calls.push(`${options.method} ${path}`);
-        const params = new URLSearchParams(query);
         let data = {};
         if (path === "/openApi/swap/v3/user/balance") data = [{ asset: "USDT", equity: "10000" }];
         else if (path === "/openApi/swap/v2/user/positions") data = [];
         else if (path === "/openApi/swap/v1/positionSide/dual") data = { dualSidePosition: "false" };
         else if (path === "/openApi/swap/v2/quote/contracts") {
           data = UNIVERSE.map((coin) => ({ symbol: `${coin}-USDT`, status: 1, quantityPrecision: 4, tradeMinQuantity: 0.0001, tradeMinUSDT: 1 }));
-        } else if (path === "/openApi/swap/v3/quote/klines") {
-          data = candles(UNIVERSE.indexOf(params.get("symbol").replace(/-USDT$/, "")));
+        } else if (path === "/openApi/swap/v1/ticker/price") {
+          data = UNIVERSE.map((coin) => ({ symbol: `${coin}-USDT`, price: "100" }));
         }
         const res = new EventEmitter();
         res.statusCode = 200;
@@ -58,8 +48,8 @@ function exchange() {
 
 const ORDER = "POST /openApi/swap/v2/trade/order";
 
-function stubStore({ lease = true, lastDay = null, renewals = Infinity } = {}) {
-  const row = { id: ID, book: "flywheel", owner_id: "did:privy:x", api_key: "FAKEKEYFAKEKEYFAKE", peak_equity: 10000, last_rebalance_day: lastDay, halted: false, paused_reason: null };
+function stubStore({ lease = true, lastDay = null, lastBook = null, renewals = Infinity } = {}) {
+  const row = { id: ID, book: "flywheel", owner_id: "did:privy:x", api_key: "FAKEKEYFAKEKEYFAKE", peak_equity: 10000, last_rebalance_day: lastDay, last_book_date: lastBook, halted: false, paused_reason: null };
   const log = [];
   let renewed = 0;
   store.getAccount = async () => (log.includes("delete") ? null : { ...row });
@@ -76,16 +66,16 @@ function stubStore({ lease = true, lastDay = null, renewals = Infinity } = {}) {
 test("an account leased by another copy is skipped and nothing is sent to BingX", async () => {
   const calls = exchange();
   const log = stubStore({ lease: false });
-  const result = await rb.rebalanceAccount(ID, { due: true });
+  const result = await rb.rebalanceAccount(ID, { due: true, bookResult: engineBook() });
   assert.deepEqual(result, { skipped: true, locked: true });
   assert.deepEqual(calls, [], "no BingX call at all");
   assert.ok(!log.includes("release"), "a lease it never took is not released");
 });
 
-test("an account another copy already finished today is skipped after taking the lease", async () => {
+test("an account another copy already finished this book on is skipped after taking the lease", async () => {
   const calls = exchange();
-  const log = stubStore({ lastDay: rb.utcDay() });
-  const result = await rb.rebalanceAccount(ID, { due: true });
+  const log = stubStore({ lastDay: rb.utcDay(), lastBook: "2026-11-27" });
+  const result = await rb.rebalanceAccount(ID, { due: true, bookResult: engineBook() });
   assert.deepEqual(result, { skipped: true, done: true });
   assert.deepEqual(calls, []);
   assert.deepEqual(log, ["claim", "release"]);
@@ -94,7 +84,7 @@ test("an account another copy already finished today is skipped after taking the
 test("a full run renews the lease before every order and releases it at the end", async () => {
   const calls = exchange();
   const log = stubStore();
-  const result = await rb.rebalanceAccount(ID, { due: true });
+  const result = await rb.rebalanceAccount(ID, { due: true, bookResult: engineBook() });
   assert.equal(result.error, undefined, result.error);
   const orders = calls.filter((call) => call === ORDER).length;
   assert.ok(orders > 0, "the book is opened");
@@ -106,7 +96,7 @@ test("a full run renews the lease before every order and releases it at the end"
 test("a run that loses its lease stops before the next order and does not record the day", async () => {
   const calls = exchange();
   const log = stubStore({ renewals: 2 });
-  const result = await rb.rebalanceAccount(ID, { due: true });
+  const result = await rb.rebalanceAccount(ID, { due: true, bookResult: engineBook() });
   assert.equal(result.leaseLost, true);
   assert.equal(result.placed, 2);
   assert.equal(calls.filter((call) => call === ORDER).length, 2, "exactly the orders sent before the lease was lost");
@@ -117,7 +107,7 @@ test("the lease is released when a run fails", async () => {
   exchange();
   const log = stubStore();
   store.secretOf = async () => { throw new Error("bad decrypt"); };
-  const result = await rb.rebalanceAccount(ID, { due: true });
+  const result = await rb.rebalanceAccount(ID, { due: true, bookResult: engineBook() });
   assert.equal(result.error, "bad decrypt");
   assert.equal(log.at(-1), "release");
 });
