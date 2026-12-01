@@ -61,6 +61,8 @@ function stubStore({ lease = true, lastDay = null, lastBook = null, renewals = I
   store.recordActivity = async () => {};
   store.tradedCoins = async () => [];
   store.markRun = async () => { log.push("markRun"); };
+  store.saveFlows = async () => 0;
+  store.markFlowsSynced = async () => {};
   return log;
 }
 

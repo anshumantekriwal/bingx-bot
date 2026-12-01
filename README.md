@@ -35,6 +35,7 @@ Modelled on [shark-bot](https://github.com/harshalmadnani/shark-bot), with BingX
 | `bingx.js` | BingX client: HMAC-SHA256 over sorted parameters, `X-BX-APIKEY`; errors are `code != 0` |
 | `store.js` | Postgres; API secrets sealed with AES-256-GCM |
 | `portfolio.js` | balance, positions, recent fills |
+| `flows.js` | transfers into and out of the perpetual account, so P&L leaves them out |
 
 ## API (all but `/health` need `Authorization: Bearer $BOT_TOKEN`)
 
@@ -43,6 +44,13 @@ Modelled on [shark-bot](https://github.com/harshalmadnani/shark-bot), with BingX
 - `GET /accounts/:id/portfolio`: balance, all positions (`inBook` for the bot's own coins), recent fills.
 - `DELETE /accounts/:id[?close=true]`
 - `GET /prices?symbols=BTCUSDT,ETHUSDT`
+- `GET /admin/overview`: every account's `startEquity`, `aum` (equity at its last run), `volume`, live `unrealized` and `pnl`, plus `deposits`, `withdrawals`, `netDeposits`, `flowsSyncedAt` and `flowsComplete`; totals at the top level.
+
+## Deposits and withdrawals are not P&L
+
+`pnl = aum - startEquity - (deposits - withdrawals)`. After each daily run (and after a drawdown halt), still holding the run lease, the bot reads the account's fund flow from BingX (`GET /openApi/swap/v2/user/income`, `incomeType` `TRANSFER` and `TRIAL_FUND`, 7-day windows, at most 4 calls a second) and stores each record once in `account_flows`. Realized P&L, funding, trading fees, liquidation and ADL rows are never read as transfers. The first sync starts a day before the account was connected; later ones start a few hours before the last. A failed sync is logged and retried on the next run; it never stops trading.
+
+Only transfers after the start-equity reading and no later than the equity reading `aum` comes from are counted. An account never synced keeps `pnl = aum - startEquity` with `flowsSyncedAt: null`. BingX keeps only the last 3 months of fund flow: an account connected before that gets `flowsComplete: false`, because earlier transfers can no longer be read.
 
 ## Run and test
 

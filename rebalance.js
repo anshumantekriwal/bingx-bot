@@ -3,6 +3,7 @@ const { BingXClient, publicGet, bingxError, symbolOf, coinOf } = require("./bing
 const { planOrders, leverageFor, grossOf, NOT_LISTED, NO_PRICE } = require("./plan");
 const { fetchBook, bookFor, bookKey } = require("./engine");
 const store = require("./store");
+const { syncAccountFlows } = require("./flows");
 
 /** Leverage the bot will set on any coin. The book is scaled down to fit under it. */
 const MAX_LEVERAGE = Number(process.env.MAX_LEVERAGE) || 10;
@@ -280,6 +281,7 @@ async function rebalanceAccount(id, options = {}) {
         lastError: errors.length ? `Stopped at the 75% drawdown; some closes failed: ${errors.join("; ")}` : "Stopped at the 75% drawdown.",
       });
       await track(row, { kind: "halt", equity, ok: errors.length === 0, detail: errors.length ? errors.join("; ") : "75% drawdown" });
+      await syncAccountFlows(row, client);
       return { halted: true, equity };
     }
 
@@ -304,6 +306,7 @@ async function rebalanceAccount(id, options = {}) {
       await store.markRun(id, { peakEquity: peak, lastRebalanceDay: today, lastBookDate: key, halted: false, lastError: null });
       console.log(`rebalance ${id.slice(0, 8)} hold (${book.version} ${book.tradeDate}): no orders`);
       await track(row, { kind: "rebalance", equity, ok: true, detail: `hold: the ${book.version} book for ${book.tradeDate} says hold, no orders` });
+      await syncAccountFlows(row, client);
       return { date: book.tradeDate, mode: book.mode, weights: {}, equity, orders: 0, errors: [], skipped: [] };
     }
 
@@ -381,6 +384,8 @@ async function rebalanceAccount(id, options = {}) {
       ok: errors.length === 0,
       detail: `finished ${summary}`,
     });
+    // After the day's orders, still under the lease: read-only on BingX, and it never throws.
+    await syncAccountFlows(row, client);
     return { date: book.tradeDate, mode: book.mode, weights, equity, orders: orders.length, errors, skipped };
   } catch (error) {
     const message = error.message || String(error);
