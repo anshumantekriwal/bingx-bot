@@ -1,6 +1,7 @@
 const os = require("os");
 const crypto = require("crypto");
 const { Pool } = require("pg");
+const { summarizeFlows, pnlOf } = require("./flows");
 
 let pool;
 
@@ -79,6 +80,58 @@ async function migrate() {
   `);
   await getPool().query("CREATE INDEX IF NOT EXISTS activity_book_at ON activity (book, at DESC)");
   await getPool().query("CREATE INDEX IF NOT EXISTS activity_account_at ON activity (account_id, at DESC)");
+  // Money moved into or out of the BingX perpetual account (flows.js), so P&L can leave it out.
+  // One row per exchange record: exchange_id is "<incomeType>:<tranId>", unique per account.
+  await getPool().query(`
+    CREATE TABLE IF NOT EXISTS account_flows (
+      id BIGSERIAL PRIMARY KEY,
+      account_id TEXT NOT NULL,
+      exchange_id TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('deposit', 'withdrawal')),
+      amount DOUBLE PRECISION NOT NULL CHECK (amount > 0),
+      income_type TEXT,
+      exchange_time TIMESTAMPTZ NOT NULL,
+      recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      UNIQUE (account_id, exchange_id)
+    )
+  `);
+  // Sync state: when the last sync finished, the exchange time it read up to, and from when the stored
+  // flows are known to be complete (BingX keeps only 3 months).
+  await getPool().query("ALTER TABLE accounts ADD COLUMN IF NOT EXISTS flows_synced_at TIMESTAMPTZ");
+  await getPool().query("ALTER TABLE accounts ADD COLUMN IF NOT EXISTS flows_synced_to TIMESTAMPTZ");
+  await getPool().query("ALTER TABLE accounts ADD COLUMN IF NOT EXISTS flows_covered_from TIMESTAMPTZ");
+}
+
+/** Store flows from flows.parseIncomeRows; a flow already stored is skipped. Returns how many were new. */
+async function saveFlows(accountId, flows) {
+  if (!flows || flows.length === 0) return 0;
+  const result = await getPool().query(
+    `INSERT INTO account_flows (account_id, exchange_id, kind, amount, income_type, exchange_time)
+     SELECT $1, f.exchange_id, f.kind, f.amount, f.income_type, to_timestamp(f.time_ms / 1000.0)
+       FROM unnest($2::text[], $3::text[], $4::float8[], $5::text[], $6::float8[])
+            AS f(exchange_id, kind, amount, income_type, time_ms)
+     ON CONFLICT (account_id, exchange_id) DO NOTHING`,
+    [
+      accountId,
+      flows.map((f) => f.exchangeId),
+      flows.map((f) => f.kind),
+      flows.map((f) => f.amount),
+      flows.map((f) => f.incomeType || null),
+      flows.map((f) => f.time),
+    ]
+  );
+  return result.rowCount;
+}
+
+async function markFlowsSynced(accountId, { syncedTo, coveredFrom }) {
+  await getPool().query(
+    `UPDATE accounts
+        SET flows_synced_at = NOW(),
+            flows_synced_to = to_timestamp($2 / 1000.0),
+            flows_covered_from = to_timestamp($3 / 1000.0)
+      WHERE id = $1`,
+    [accountId, syncedTo, coveredFrom]
+  );
 }
 
 function num(value) {
@@ -144,7 +197,14 @@ function numOrNull(value) {
   return Number.isFinite(n) ? n : null;
 }
 
-/** Connected accounts and their recorded book, without keys or secrets. */
+/**
+ * Connected accounts and their recorded book, without keys or secrets.
+ *
+ * pnl = aum - startEquity - (deposits - withdrawals). Deposits and withdrawals are BingX transfers into or out
+ * of the perpetual account after the start-equity reading and no later than the equity reading `aum` is from.
+ * An account whose transfers were never synced keeps pnl = aum - startEquity, with flowsSyncedAt null.
+ * flowsComplete is false when the account started before the oldest flow BingX still keeps (3 months).
+ */
 async function adminOverview() {
   const result = await getPool().query(`
     SELECT a.id,
@@ -153,18 +213,43 @@ async function adminOverview() {
            COALESCE(NULLIF(a.book, ''), 'flywheel') AS book,
            a.halted,
            a.last_run_at,
+           a.flows_synced_at,
+           a.flows_covered_from,
            COALESCE(a.started_equity, (SELECT equity FROM activity WHERE account_id = a.id AND equity IS NOT NULL ORDER BY at ASC LIMIT 1)) AS start_equity,
+           CASE WHEN a.started_equity IS NOT NULL THEN a.created_at
+                ELSE (SELECT at FROM activity WHERE account_id = a.id AND equity IS NOT NULL ORDER BY at ASC LIMIT 1) END AS start_at,
            COALESCE(SUM(act.notional_usd) FILTER (WHERE act.kind = 'order' AND act.ok IS TRUE), 0)::float8 AS volume,
-           (SELECT equity FROM activity WHERE account_id = a.id AND equity IS NOT NULL ORDER BY at DESC LIMIT 1) AS aum
+           (SELECT equity FROM activity WHERE account_id = a.id AND equity IS NOT NULL ORDER BY at DESC LIMIT 1) AS aum,
+           (SELECT at FROM activity WHERE account_id = a.id AND equity IS NOT NULL ORDER BY at DESC LIMIT 1) AS aum_at
     FROM accounts a
     LEFT JOIN activity act ON act.account_id = a.id
     GROUP BY a.id
     ORDER BY MIN(a.created_at) ASC
   `);
-  const rows = result.rows.map((row) => {
+  const flowRows = await getPool().query(
+    `SELECT f.account_id, f.kind, f.amount, f.exchange_time
+       FROM account_flows f JOIN accounts a ON a.id = f.account_id
+      WHERE a.flows_synced_at IS NOT NULL`
+  );
+  const flowsByAccount = new Map();
+  for (const flow of flowRows.rows) {
+    const list = flowsByAccount.get(flow.account_id) || [];
+    list.push({ kind: flow.kind, amount: Number(flow.amount), time: flow.exchange_time });
+    flowsByAccount.set(flow.account_id, list);
+  }
+  return overviewFrom(result.rows, flowsByAccount);
+}
+
+/** The overview's arithmetic, separate from the queries so it can be tested without a database. */
+function overviewFrom(accountRows, flowsByAccount = new Map()) {
+  const rows = accountRows.map((row) => {
     const volume = Number(row.volume) || 0;
     const startEquity = numOrNull(row.start_equity);
     const aum = numOrNull(row.aum);
+    const synced = row.flows_synced_at != null;
+    const flows = synced ? summarizeFlows(flowsByAccount.get(row.id) || [], { startAt: row.start_at, aumAt: row.aum_at }) : null;
+    const coveredFrom = row.flows_covered_from ? new Date(row.flows_covered_from).getTime() : null;
+    const startAt = row.start_at ? new Date(row.start_at).getTime() : null;
     return {
       id: row.id,
       ownerId: row.owner_id || null,
@@ -176,13 +261,21 @@ async function adminOverview() {
       volume,
       startEquity,
       aum,
-      pnl: startEquity != null && aum != null ? aum - startEquity : null,
+      pnl: pnlOf({ aum, startEquity, netDeposits: flows ? flows.netDeposits : null }),
       fees: 0,
       unrealized: null,
+      deposits: flows ? flows.deposits : null,
+      withdrawals: flows ? flows.withdrawals : null,
+      netDeposits: flows ? flows.netDeposits : null,
+      flowsSyncedAt: synced ? row.flows_synced_at : null,
+      // False: the account started before the oldest transfer BingX keeps, so earlier ones may be missing.
+      flowsComplete: synced ? coveredFrom != null && startAt != null && coveredFrom <= startAt : null,
     };
   });
   const pnls = rows.map((row) => row.pnl).filter((value) => value != null);
   const aums = rows.map((row) => row.aum).filter((value) => value != null);
+  const deposits = rows.map((row) => row.deposits).filter((value) => value != null);
+  const withdrawals = rows.map((row) => row.withdrawals).filter((value) => value != null);
   return {
     unit: "USDT",
     feeBps: 0,
@@ -192,6 +285,8 @@ async function adminOverview() {
     aum: aums.length ? aums.reduce((sum, value) => sum + value, 0) : null,
     fees: 0,
     unrealized: null,
+    deposits: deposits.length ? deposits.reduce((sum, value) => sum + value, 0) : null,
+    withdrawals: withdrawals.length ? withdrawals.reduce((sum, value) => sum + value, 0) : null,
     rows,
   };
 }
@@ -351,4 +446,7 @@ module.exports = {
   listActivity,
   activitySummary,
   adminOverview,
+  overviewFrom,
+  saveFlows,
+  markFlowsSynced,
 };

@@ -70,6 +70,8 @@ function stubStore({ lease = true, lastDay = null, renewals = Infinity } = {}) {
   store.secretOf = async () => "FAKESECRETFAKESECRET";
   store.recordActivity = async () => {};
   store.markRun = async () => { log.push("markRun"); };
+  store.saveFlows = async () => 0;
+  store.markFlowsSynced = async () => {};
   return log;
 }
 

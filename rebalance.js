@@ -2,6 +2,7 @@ const { UNIVERSE, targetWeights, shouldHalt } = require("./book");
 const { BingXClient, publicGet, bingxError, symbolOf, coinOf } = require("./bingx");
 const { planOrders, leverageFor, grossOf } = require("./plan");
 const store = require("./store");
+const { syncAccountFlows } = require("./flows");
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** Leverage the bot will set on any coin. The book is scaled down to fit under it. */
@@ -247,6 +248,7 @@ async function rebalanceAccount(id, options = {}) {
         lastError: errors.length ? `Stopped at the 75% drawdown; some closes failed: ${errors.join("; ")}` : "Stopped at the 75% drawdown.",
       });
       await track(row, { kind: "halt", equity, ok: errors.length === 0, detail: errors.length ? errors.join("; ") : "75% drawdown" });
+      await syncAccountFlows(row, client);
       return { halted: true, equity };
     }
 
@@ -329,6 +331,8 @@ async function rebalanceAccount(id, options = {}) {
       ok: errors.length === 0,
       detail: `finished orders=${orders.length} errors=${errors.length} skipped=${skipped.length} scale=${scale.toFixed(2)}`,
     });
+    // After the day's orders, still under the lease: read-only on BingX, and it never throws.
+    await syncAccountFlows(row, client);
     return { date: book.date, weights, equity, orders: orders.length, errors, skipped };
   } catch (error) {
     const message = error.message || String(error);
